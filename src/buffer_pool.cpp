@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 
 // ============================================================================
@@ -137,6 +138,7 @@ BufferPool::BufferPool(size_t pool_size, DiskManager* disk_manager,
       lru_head_(-1), lru_tail_(-1),
       policy_(policy), lru_k_(std::max(1, lru_k)) {
 
+    if (policy_ == ReplacementPolicy::SACR_REGRET) regret_candidates_.reserve(pool_size_);
     pages_ = new Page[pool_size_];
     lru_nodes_ = new LRUNode[pool_size_];
 
@@ -240,6 +242,16 @@ double BufferPool::WriteLoss(frame_id_t frame_id) const {
     return loss;
 }
 
+double BufferPool::ReadLoss(page_id_t page_id) const {
+    // Noisy-OR combines reuse history and structural coverage.
+    return 1.0 - (1.0 - ReuseEvidence(page_id)) * (1.0 - 0.65 * StructuralPrior(page_id));
+}
+
+int64_t BufferPool::EvidenceTime(page_id_t page_id) const {
+    const auto last = last_evidence_time_.find(page_id);
+    return last == last_evidence_time_.end() ? 0 : last->second;
+}
+
 bool BufferPool::FindVictim(frame_id_t* out_frame_id) {
     int free_frame = PopFromFree();
     if (free_frame != -1) {
@@ -249,6 +261,9 @@ bool BufferPool::FindVictim(frame_id_t* out_frame_id) {
 
     if (policy_ == ReplacementPolicy::SACR) {
         return FindSACRVictim(out_frame_id);
+    }
+    if (policy_ == ReplacementPolicy::SACR_REGRET) {
+        return FindSACRRegretVictim(out_frame_id);
     }
     if (policy_ == ReplacementPolicy::LRU_K) {
         return FindLRUKVictim(out_frame_id);
@@ -330,17 +345,9 @@ bool BufferPool::FindSACRVictim(frame_id_t* out_frame_id) {
         if (pages_[cur].pin_count_ != 0) continue;
 
         page_id_t pid = pages_[cur].GetPageId();
-        double history = ReuseEvidence(pid);
-        double structure = StructuralPrior(pid);
-        // Noisy-OR: either observed reuse or structural coverage can provide
-        // a reason to expect another read, without double-counting overlap.
-        double reuse_probability = 1.0 - (1.0 - history) * (1.0 - 0.65 * structure);
-        double loss = sacr_read_cost_ * reuse_probability
+        double loss = sacr_read_cost_ * ReadLoss(pid)
                     + sacr_write_cost_ * WriteLoss(cur);
-
-        int64_t evidence_time = 0;
-        auto last = last_evidence_time_.find(pid);
-        if (last != last_evidence_time_.end()) evidence_time = last->second;
+        int64_t evidence_time = EvidenceTime(pid);
 
         if (loss < best_loss - 1e-12 ||
             (std::abs(loss - best_loss) <= 1e-12 && evidence_time < oldest_evidence)) {
@@ -350,16 +357,51 @@ bool BufferPool::FindSACRVictim(frame_id_t* out_frame_id) {
         }
     }
 
-    if (best_frame == -1) return false;
+    return EvictSACRFrame(best_frame, out_frame_id);
+}
 
-    ApplyMiniPageToFrame(best_frame);
-    if (pages_[best_frame].is_dirty_) {
-        disk_manager_->WritePage(pages_[best_frame].GetPageId(), pages_[best_frame].GetData());
+void BufferPool::ConfigureSACRRegret(double low_write_ratio, double high_write_ratio,
+                                    bool use_bit_planes) {
+    if (!std::isfinite(low_write_ratio) || !std::isfinite(high_write_ratio) ||
+        low_write_ratio < 0.0 || high_write_ratio < low_write_ratio ||
+        high_write_ratio > std::numeric_limits<double>::max() / 4.0) {
+        throw std::invalid_argument("Expected a finite, non-negative SACR cost interval");
+    }
+    low_write_ratio_ = low_write_ratio;
+    high_write_ratio_ = high_write_ratio;
+    use_regret_bit_planes_ = use_bit_planes;
+}
+
+bool BufferPool::FindSACRRegretVictim(frame_id_t* out_frame_id) {
+    regret_candidates_.clear();
+    const double low_scale = 1.0 / (1.0 + 2.0 * low_write_ratio_);
+    const double high_scale = 1.0 / (1.0 + 2.0 * high_write_ratio_);
+    for (int cur = lru_head_; cur != -1; cur = lru_nodes_[cur].next) {
+        if (pages_[cur].pin_count_ != 0) continue;
+        const page_id_t pid = pages_[cur].GetPageId();
+        const double read = ReadLoss(pid);
+        const double write = WriteLoss(cur);
+        // Each pairwise normalized loss difference is a monotone
+        // linear-fractional function of the cost ratio. The maximum over
+        // competitors and ratios is therefore attained at an endpoint.
+        regret_candidates_.push_back({cur, EvidenceTime(pid),
+                                      (read + low_write_ratio_ * write) * low_scale,
+                                      (read + high_write_ratio_ * write) * high_scale});
+    }
+    return EvictSACRFrame(sacr::SelectVictim(regret_candidates_, use_regret_bit_planes_),
+                          out_frame_id);
+}
+
+bool BufferPool::EvictSACRFrame(int frame_id, frame_id_t* out_frame_id) {
+    if (frame_id == -1) return false;
+    ApplyMiniPageToFrame(frame_id);
+    if (pages_[frame_id].is_dirty_) {
+        disk_manager_->WritePage(pages_[frame_id].GetPageId(), pages_[frame_id].GetData());
         stats_.dirty_flushes++;
     }
-    page_table_.erase(pages_[best_frame].GetPageId());
-    DetachFromLRU(best_frame);
-    *out_frame_id = static_cast<frame_id_t>(best_frame);
+    page_table_.erase(pages_[frame_id].GetPageId());
+    DetachFromLRU(frame_id);
+    *out_frame_id = static_cast<frame_id_t>(frame_id);
     stats_.evictions++;
     return true;
 }

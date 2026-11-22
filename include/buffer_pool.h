@@ -2,6 +2,7 @@
 #include "common.h"
 #include "page.h"
 #include "disk_manager.h"
+#include "sacr_regret.h"
 #include <cstdint>
 #include <deque>
 #include <unordered_map>
@@ -19,7 +20,8 @@ struct LRUNode {
 enum class ReplacementPolicy {
     LRU,
     LRU_K,
-    SACR
+    SACR,
+    SACR_REGRET
 };
 
 enum class AccessKind {
@@ -104,6 +106,8 @@ public:
     void SetPageContext(page_id_t page_id, PageRole role, int depth);
     void ConfigureSACR(bool use_structure, bool use_write_cost,
                        double read_cost = 1.0, double write_cost = 1.0);
+    void ConfigureSACRRegret(double low_write_ratio, double high_write_ratio,
+                             bool use_bit_planes);
 
     PageGuard FetchPageGuard(page_id_t page_id, AccessKind kind = AccessKind::Regular);
     PageGuard NewPageGuard(page_id_t* out_page_id);
@@ -121,10 +125,14 @@ private:
     bool FindLRUVictim(frame_id_t* out_frame_id);
     bool FindLRUKVictim(frame_id_t* out_frame_id);
     bool FindSACRVictim(frame_id_t* out_frame_id);
+    bool FindSACRRegretVictim(frame_id_t* out_frame_id);
+    bool EvictSACRFrame(int frame_id, frame_id_t* out_frame_id);
     void RecordAccess(page_id_t page_id, AccessKind kind);
     int64_t BackwardKDistance(page_id_t page_id) const;
     double ReuseEvidence(page_id_t page_id) const;
     double StructuralPrior(page_id_t page_id) const;
+    double ReadLoss(page_id_t page_id) const;
+    int64_t EvidenceTime(page_id_t page_id) const;
     double WriteLoss(frame_id_t frame_id) const;
     void ApplyMiniPageToFrame(frame_id_t frame_id);
 
@@ -161,6 +169,10 @@ private:
     bool sacr_use_write_cost_ = true;
     double sacr_read_cost_ = 1.0;
     double sacr_write_cost_ = 1.0;
+    double low_write_ratio_ = 0.25;
+    double high_write_ratio_ = 8.0;
+    bool use_regret_bit_planes_ = false;
+    std::vector<sacr::Candidate> regret_candidates_;
 
     static constexpr int MINI_PAGE_FLUSH_THRESHOLD = PAGE_SIZE;
 };

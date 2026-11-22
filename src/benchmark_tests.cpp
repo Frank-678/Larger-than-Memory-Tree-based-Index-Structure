@@ -18,6 +18,8 @@ static constexpr int REPEATS_LARGE = 3; // 1 warm-up + 2 steady-state
 #include <string>
 #include <filesystem>
 #include <algorithm>
+#include <optional>
+#include <array>
 
 // ============================================================================
 // Benchmark 1: Lookup throughput at different data scales
@@ -526,6 +528,7 @@ struct SACRVariant {
     bool scan_hint;
     bool structure;
     bool write_cost;
+    bool use_bit_planes = false;
 };
 
 struct WorkloadMix {
@@ -533,6 +536,7 @@ struct WorkloadMix {
     int point;
     int scan;
     int update;
+    bool use_mini_writes = false;
 };
 
 void PreparePages(DiskManager& dm, std::vector<page_id_t>* ids, int count, char fill) {
@@ -546,7 +550,8 @@ void PreparePages(DiskManager& dm, std::vector<page_id_t>* ids, int count, char 
 }
 
 void RunSACRTrace(const SACRVariant& variant, const WorkloadMix& mix,
-                  int run, double write_cost, std::ostream& out) {
+                  int run, double write_cost, std::ostream& out,
+                  std::optional<double> decision_write_cost = std::nullopt) {
     std::remove("ltm_sacr.db");
     DiskManager dm("ltm_sacr.db");
 
@@ -558,7 +563,10 @@ void RunSACRTrace(const SACRVariant& variant, const WorkloadMix& mix,
 
     BufferPool bp(24, &dm, variant.policy, 2);
     if (variant.policy == ReplacementPolicy::SACR) {
-        bp.ConfigureSACR(variant.structure, variant.write_cost, 1.0, write_cost);
+        bp.ConfigureSACR(variant.structure, variant.write_cost, 1.0,
+                         decision_write_cost.value_or(write_cost));
+    } else if (variant.policy == ReplacementPolicy::SACR_REGRET) {
+        bp.ConfigureSACRRegret(0.25, 8.0, variant.use_bit_planes);
     }
 
     auto touch = [&](page_id_t id, AccessKind kind, PageRole role, int depth,
@@ -579,6 +587,7 @@ void RunSACRTrace(const SACRVariant& variant, const WorkloadMix& mix,
     bp.ResetStats();
     const int logical_ops = 24000;
     int scan_cursor = run * 17;
+    std::array<char, 256> update_bytes{};
     auto start = std::chrono::high_resolution_clock::now();
 
     for (int i = 0; i < logical_ops; ++i) {
@@ -600,7 +609,14 @@ void RunSACRTrace(const SACRVariant& variant, const WorkloadMix& mix,
             int leaf = (i * 11 + run * 3) % update.size();
             touch(internal[0], AccessKind::Update, PageRole::Internal, 0, false);
             touch(internal[1 + ((i * 5 + leaf) % 11)], AccessKind::Update, PageRole::Internal, 1, false);
-            touch(update[leaf], AccessKind::Update, PageRole::Leaf, 2, true);
+            const bool buffer_write = mix.use_mini_writes && (i + run) % 3 != 0;
+            touch(update[leaf], AccessKind::Update, PageRole::Leaf, 2, !buffer_write);
+            if (buffer_write) {
+                const int length = 32 << ((i + run) % 4);
+                const int block = (i * 13 + run) % (PAGE_SIZE / length);
+                update_bytes.fill(static_cast<char>(i % 127));
+                bp.MiniWrite(update[leaf], block * length, update_bytes.data(), length);
+            }
         }
     }
 
@@ -678,6 +694,91 @@ void RunResearchBenchmarks() {
     std::filesystem::create_directories("data");
     Benchmark_SACR_Ablation();
     Benchmark_SACR_Cost_Sensitivity();
+}
+
+bool RunEncodingBenchmarks() {
+    std::filesystem::create_directories("data");
+    std::ofstream trace("data/sacr_regret_trace.csv");
+    std::ofstream selection("data/sacr_regret_selection.csv");
+    if (!trace || !selection) {
+        std::cerr << "Cannot open SACR encoding benchmark outputs\n";
+        return false;
+    }
+    trace << "Workload,Policy,Run,WriteCost,Fetches,Hits,Misses,DirtyFlushes,TotalIO,"
+             "WeightedIOCost,HitRate,Throughput_IOPS\n";
+    selection << "Candidates,Mode,Run,MeanDecisionNs,VictimChecksum\n";
+
+    std::mt19937 generator(445);
+    for (int count : {24, 64, 256, 1024}) {
+        std::vector<std::vector<sacr::Candidate>> inputs(64);
+        for (auto& candidates : inputs) {
+            candidates.reserve(count);
+            for (int i = 0; i < count; ++i) {
+                const double read = (generator() % 10001) / 10000.0;
+                const double write = static_cast<double>(generator() % 3);
+                candidates.push_back({i, i, (read + 0.25 * write) / 1.5,
+                                     (read + 8.0 * write) / 17.0});
+            }
+        }
+        for (const auto& candidates : inputs) {
+            if (sacr::SelectVictim(candidates, false) != sacr::SelectVictim(candidates, true)) {
+                std::cerr << "Bit-plane selection disagreed with scalar selection\n";
+                return false;
+            }
+        }
+        for (int run = 0; run < 5; ++run) {
+            for (int index = 0; index < 2; ++index) {
+                const bool bits = (run + index) % 2 != 0;
+                constexpr int repetitions = 128;
+                int64_t checksum = 0;
+                const auto start = std::chrono::steady_clock::now();
+                for (int repeat = 0; repeat < repetitions; ++repeat) {
+                    for (const auto& candidates : inputs) {
+                        checksum += sacr::SelectVictim(candidates, bits);
+                    }
+                }
+                const auto elapsed = std::chrono::steady_clock::now() - start;
+                const double mean = std::chrono::duration<double, std::nano>(elapsed).count() /
+                                    (repetitions * inputs.size());
+                selection << count << ',' << (bits ? "BitPlanes" : "Scalar") << ','
+                          << run << ',' << mean << ',' << checksum << '\n';
+            }
+        }
+    }
+
+    const WorkloadMix mixes[] = {{"scan-heavy", 50, 35, 15}, {"balanced", 50, 25, 25},
+                                 {"update-heavy", 45, 10, 45},
+                                 {"mini-write-heavy", 45, 10, 45, true}};
+    struct Trial {
+        SACRVariant variant;
+        std::optional<double> decision_ratio;
+    };
+    const Trial trials[] = {
+        {{"SACR-RS", ReplacementPolicy::SACR, true, true, false}, std::nullopt},
+        {{"SACR-RSW-Matched", ReplacementPolicy::SACR, true, true, true}, std::nullopt},
+        {{"SACR-RSW-Fixed1", ReplacementPolicy::SACR, true, true, true}, 1.0},
+        {{"SACR-RSW-Fixed4", ReplacementPolicy::SACR, true, true, true}, 4.0},
+        {{"SACR-Regret", ReplacementPolicy::SACR_REGRET, true, true, true}, std::nullopt},
+        {{"SACR-Regret-Bits", ReplacementPolicy::SACR_REGRET, true, true, true, true}, std::nullopt},
+    };
+    for (const auto& mix : mixes) {
+        for (double write_ratio : {0.25, 0.5, 1.0, 2.0, 4.0, 8.0}) {
+            for (const Trial& trial : trials) {
+                for (int run = 0; run < 3; ++run) {
+                    RunSACRTrace(trial.variant, mix, run, write_ratio, trace, trial.decision_ratio);
+                }
+            }
+        }
+    }
+
+    trace.close();
+    selection.close();
+    if (!trace || !selection) {
+        std::cerr << "Failed to write SACR encoding benchmark outputs\n";
+        return false;
+    }
+    std::cout << "Wrote data/sacr_regret_trace.csv and data/sacr_regret_selection.csv\n";
+    return true;
 }
 
 // ============================================================================

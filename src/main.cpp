@@ -9,13 +9,15 @@
 void RunAllCorrectnessTests();
 void RunAllBenchmarks();
 void RunResearchBenchmarks();
+bool RunEncodingBenchmarks();
 
 namespace {
 void PrintUsage(const char* program) {
-    std::cout << "Usage: " << program << " [--tests | --benchmarks | --research | --all | --help]\n"
+    std::cout << "Usage: " << program << " [--tests | --benchmarks | --research | --encoding | --all | --help]\n"
               << "  --tests       Run correctness checks only\n"
               << "  --benchmarks  Generate all benchmark CSV datasets\n"
               << "  --research    Generate SACR baseline, ablation, and sensitivity data\n"
+              << "  --encoding    Compare robust SACR and bit-encoded victim selection\n"
               << "  --all         Run correctness tests and benchmarks (default)\n"
               << "  --help        Show this message\n";
 }
@@ -45,6 +47,8 @@ int main(int argc, char* argv[]) {
             run_tests = false;
             run_benchmarks = false;
             run_research_only = true;
+        } else if (option == "--encoding") {
+            return RunEncodingBenchmarks() ? 0 : 1;
         } else if (option == "--all") {
             // Keep the default behaviour.
         } else if (option == "--help" || option == "-h") {

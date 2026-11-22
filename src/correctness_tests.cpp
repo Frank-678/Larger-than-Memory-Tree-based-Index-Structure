@@ -545,6 +545,72 @@ static void Test_OptimisticCrabbing_Pin_Discipline() {
     bp.UnpinPage(extra, false);
 }
 
+static void Test_SACR_Regret_Encoding() {
+    const std::vector<sacr::Candidate> clean_and_dirty = {
+        {0, 1, 0.9 / 1.5, 0.9 / 17.0},
+        {1, 2, 0.25 / 1.5, 8.0 / 17.0},
+    };
+    AssertTopologicalPoint(sacr::SelectVictim(clean_and_dirty, false) == 1,
+        "Test_14", 1, "Minimizing worst regret can choose the high-endpoint loser");
+
+    const std::vector<sacr::Candidate> same_bucket = {
+        {3, 1, 0.201, 0.501},
+        {4, 2, 0.200, 0.500},
+        {7, 4, 0.510, 0.210},
+    };
+    AssertTopologicalPoint(sacr::SelectVictim(same_bucket, true) == 4,
+        "Test_14", 2, "Refine the lowest bucket before breaking exact ties");
+
+    std::vector<sacr::Candidate> tied(65, {9, 4, 0.2, 0.3});
+    tied[64] = {71, 1, 0.2, 0.3};
+    AssertTopologicalPoint(sacr::SelectVictim(tied, true) == 71,
+        "Test_14", 3, "Choose the oldest evidence across 64-candidate blocks");
+
+    std::mt19937 generator(445);
+    bool matches_scalar = true;
+    for (std::size_t count : {0, 1, 23, 24, 63, 64, 65, 128, 129, 256}) {
+        for (int trial = 0; trial < 30; ++trial) {
+            std::vector<sacr::Candidate> candidates;
+            for (std::size_t i = 0; i < count; ++i) {
+                candidates.push_back({static_cast<int>(i), static_cast<int64_t>(generator() % 19),
+                                      (generator() % 2501) / 2500.0,
+                                      (generator() % 2501) / 2500.0});
+            }
+            matches_scalar &= sacr::SelectVictim(candidates, false) ==
+                              sacr::SelectVictim(candidates, true);
+        }
+    }
+    AssertTopologicalPoint(matches_scalar, "Test_14", 4,
+        "Bit selection matches scalar selection on 300 deterministic samples");
+
+    const std::string path = "ltm_test_14_regret.db";
+    std::remove(path.c_str());
+    for (bool use_planes : {false, true}) {
+        DiskManager dm(path);
+        BufferPool bp(2, &dm, ReplacementPolicy::SACR_REGRET);
+        bp.ConfigureSACRRegret(0.25, 8.0, use_planes);
+        page_id_t first, second, next;
+        Page* pinned = bp.NewPage(&first);
+        Page* dirty = bp.NewPage(&second);
+        const bool all_pinned_rejected = pinned && dirty && bp.NewPage(&next) == nullptr;
+        AssertTopologicalPoint(all_pinned_rejected, "Test_14", 5,
+            "Replacement refuses an all-pinned buffer pool");
+        if (!all_pinned_rejected) continue;
+
+        const char patch[] = {'R', 'S', 'W'};
+        bp.UnpinPage(second, false);
+        const bool buffered = bp.MiniWrite(second, 40, patch, sizeof(patch));
+        Page* evictor = bp.NewPage(&next);
+        char persisted[PAGE_SIZE]{};
+        dm.ReadPage(second, persisted);
+        AssertTopologicalPoint(buffered && evictor && pinned->GetPageId() == first &&
+            std::memcmp(persisted + 40, patch, sizeof(patch)) == 0,
+            "Test_14", 6, "Evict only the unpinned frame and flush buffered writes");
+        if (evictor) bp.UnpinPage(next, false);
+        bp.UnpinPage(first, false);
+    }
+}
+
 // ============================================================================
 // Run all correctness tests
 // ============================================================================
@@ -564,6 +630,7 @@ void RunAllCorrectnessTests() {
     Test_MiniPage_Coalescing();
     Test_MiniPage_Eviction_Flush();
     Test_OptimisticCrabbing_Pin_Discipline();
+    Test_SACR_Regret_Encoding();
 
     std::cout << "\n========== Correctness tests complete ==========" << std::endl;
 }
