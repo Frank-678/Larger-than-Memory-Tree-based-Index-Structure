@@ -7,12 +7,13 @@ import os
 from pathlib import Path
 import numpy as np
 
-mpl.rcParams['font.sans-serif'] = ['SimHei', 'DejaVu Sans']
+mpl.rcParams['font.sans-serif'] = ['Noto Sans CJK SC', 'SimHei', 'DejaVu Sans']
 mpl.rcParams['axes.unicode_minus'] = False
 plt.style.use('seaborn-v0_8-darkgrid')
 
-figures_dir = Path(__file__).parent / 'data'
-figures_dir.mkdir(exist_ok=True)
+data_dir = Path(__file__).resolve().parent.parent / 'data'
+out_dir = Path(__file__).resolve().parent.parent / 'result' / 'plots'
+out_dir.mkdir(parents=True, exist_ok=True)
 
 
 def safe_read_csv(filename):
@@ -80,8 +81,8 @@ def plot_with_repeats(ax, data, x_col, y_col, run_col,
 
 def plot_iops_comparison():
     print("Generating: IOPS Comparison...")
-    lookup_data = safe_read_csv(str(figures_dir / 'lookup_iops_by_scale.csv'))
-    mixed_data = safe_read_csv(str(figures_dir / 'mixed_workload.csv'))
+    lookup_data = safe_read_csv(str(data_dir / 'lookup_iops_by_scale.csv'))
+    mixed_data = safe_read_csv(str(data_dir / 'mixed_workload.csv'))
 
     if lookup_data is None:
         return
@@ -103,13 +104,13 @@ def plot_iops_comparison():
     ax.legend(fontsize=10)
     ax.grid(True, alpha=0.3)
     plt.tight_layout()
-    plt.savefig(str(figures_dir / 'iops_comparison.png'), dpi=150)
+    plt.savefig(str(out_dir / 'iops_comparison.png'), dpi=150)
     plt.close()
 
 
 def plot_cache_efficiency():
     print("Generating: Cache Pressure Analysis...")
-    cache_data = safe_read_csv(str(figures_dir / 'cache_pressure_by_pool_size.csv'))
+    cache_data = safe_read_csv(str(data_dir / 'cache_pressure_by_pool_size.csv'))
     if cache_data is None:
         return
 
@@ -128,15 +129,15 @@ def plot_cache_efficiency():
     ax.legend(fontsize=10)
     ax.grid(True, alpha=0.3)
     plt.tight_layout()
-    plt.savefig(str(figures_dir / 'cache_efficiency.png'), dpi=150)
+    plt.savefig(str(out_dir / 'cache_efficiency.png'), dpi=150)
     plt.close()
 
 
 def plot_waf_analysis():
     print("Generating: WAF Analysis...")
-    waf_data = safe_read_csv(str(figures_dir / 'write_amplification.csv'))
+    waf_data = safe_read_csv(str(data_dir / 'write_amplification.csv'))
     if waf_data is None:
-        waf_data = safe_read_csv(str(figures_dir / 'waf_real.csv'))
+        waf_data = safe_read_csv(str(data_dir / 'waf_real.csv'))
         if waf_data is None:
             return
 
@@ -153,13 +154,13 @@ def plot_waf_analysis():
     ax.legend(fontsize=10)
     ax.grid(True, alpha=0.3, axis='y')
     plt.tight_layout()
-    plt.savefig(str(figures_dir / 'waf_analysis.png'), dpi=150)
+    plt.savefig(str(out_dir / 'waf_analysis.png'), dpi=150)
     plt.close()
 
 
 def plot_tree_height_evolution():
     print("Generating: Tree Height Evolution...")
-    height_data = safe_read_csv(str(figures_dir / 'tree_height_evolution.csv'))
+    height_data = safe_read_csv(str(data_dir / 'tree_height_evolution.csv'))
     if height_data is None:
         return
 
@@ -177,13 +178,13 @@ def plot_tree_height_evolution():
     ax.legend(fontsize=10)
     ax.grid(True, alpha=0.3)
     plt.tight_layout()
-    plt.savefig(str(figures_dir / 'tree_height_evolution.png'), dpi=150)
+    plt.savefig(str(out_dir / 'tree_height_evolution.png'), dpi=150)
     plt.close()
 
 
 def plot_io_pattern_comparison():
     print("Generating: I/O Pattern Comparison...")
-    io_data = safe_read_csv(str(figures_dir / 'sequential_vs_random.csv'))
+    io_data = safe_read_csv(str(data_dir / 'sequential_vs_random.csv'))
     if io_data is None:
         return
 
@@ -207,13 +208,13 @@ def plot_io_pattern_comparison():
     ax.legend(fontsize=10)
     ax.grid(True, alpha=0.3)
     plt.tight_layout()
-    plt.savefig(str(figures_dir / 'io_pattern_comparison.png'), dpi=150)
+    plt.savefig(str(out_dir / 'io_pattern_comparison.png'), dpi=150)
     plt.close()
 
 
 def plot_working_set_pressure():
     print("Generating: Working Set Pressure Analysis...")
-    ws_data = safe_read_csv(str(figures_dir / 'working_set_pressure.csv'))
+    ws_data = safe_read_csv(str(data_dir / 'working_set_pressure.csv'))
     if ws_data is None:
         return
 
@@ -235,7 +236,55 @@ def plot_working_set_pressure():
     ax.legend(fontsize=10)
     ax.grid(True, alpha=0.3)
     plt.tight_layout()
-    plt.savefig(str(figures_dir / 'working_set_pressure.png'), dpi=150)
+    plt.savefig(str(out_dir / 'working_set_pressure.png'), dpi=150)
+    plt.close()
+
+
+def plot_scan_pollution():
+    print("Generating: Scan Pollution Comparison...")
+    data = safe_read_csv(str(data_dir / 'scan_pollution_lru_vs_lruk.csv'))
+    if data is None:
+        return
+
+    summary = data.groupby('Policy', as_index=False).agg(
+        HotHitRate=('HotHitRate', 'mean'),
+        Throughput_IOPS=('Throughput_IOPS', 'mean')
+    )
+    fig, ax = plt.subplots(figsize=(9, 5.5))
+    colors = ['#9BB8A5', '#447A68']
+    bars = ax.bar(summary['Policy'], summary['HotHitRate'] * 100,
+                  color=colors, width=0.55)
+    ax.set_ylim(0, 110)
+    ax.set_ylabel('Hot-set retention after scan (%)', fontsize=12, fontweight='bold')
+    ax.set_title('Scan Pollution Resistance', fontsize=14, fontweight='bold')
+    ax.grid(True, alpha=0.2, axis='y')
+    for bar, value in zip(bars, summary['HotHitRate'] * 100):
+        ax.text(bar.get_x() + bar.get_width() / 2, value + 3,
+                f'{value:.0f}%', ha='center', va='bottom', fontweight='bold')
+    plt.tight_layout()
+    plt.savefig(str(out_dir / 'scan_pollution.png'), dpi=180)
+    plt.close()
+
+
+def plot_mini_page_buffer():
+    print("Generating: Mini-page Write Buffer...")
+    data = safe_read_csv(str(data_dir / 'mini_page_write_buffer.csv'))
+    if data is None:
+        return
+
+    fig, ax = plt.subplots(figsize=(9, 5.5))
+    bars = ax.bar(data['Mode'], data['WAF'], color=['#D7A66A', '#447A68'], width=0.55)
+    ax.set_yscale('log')
+    ax.set_ylabel('Estimated write amplification (x)', fontsize=12, fontweight='bold')
+    ax.set_title('Small-write Coalescing (8-byte updates)', fontsize=14, fontweight='bold')
+    ax.grid(True, alpha=0.2, axis='y')
+    for bar, value in zip(bars, data['WAF']):
+        ax.text(bar.get_x() + bar.get_width() / 2, value * 1.12,
+                f'{value:g}x', ha='center', va='bottom', fontweight='bold')
+    fig.text(0.5, 0.01, 'Byte-model estimate; not device-level physical write measurement.',
+             ha='center', fontsize=9, color='#58645E')
+    plt.tight_layout(rect=[0, 0.04, 1, 1])
+    plt.savefig(str(out_dir / 'mini_page_write_buffer.png'), dpi=180)
     plt.close()
 
 
@@ -243,10 +292,10 @@ def plot_summary_dashboard():
     print("Generating: Summary Dashboard...")
     fig = plt.figure(figsize=(16, 10))
 
-    lookup_data = safe_read_csv(str(figures_dir / 'lookup_iops_by_scale.csv'))
-    cache_data = safe_read_csv(str(figures_dir / 'cache_pressure_by_pool_size.csv'))
-    height_data = safe_read_csv(str(figures_dir / 'tree_height_evolution.csv'))
-    ws_data = safe_read_csv(str(figures_dir / 'working_set_pressure.csv'))
+    lookup_data = safe_read_csv(str(data_dir / 'lookup_iops_by_scale.csv'))
+    cache_data = safe_read_csv(str(data_dir / 'cache_pressure_by_pool_size.csv'))
+    height_data = safe_read_csv(str(data_dir / 'tree_height_evolution.csv'))
+    ws_data = safe_read_csv(str(data_dir / 'working_set_pressure.csv'))
 
     if lookup_data is not None:
         ax1 = plt.subplot(2, 2, 1)
@@ -291,7 +340,7 @@ def plot_summary_dashboard():
 
     plt.suptitle('LTM B+ Tree Performance Dashboard', fontsize=16, fontweight='bold', y=0.995)
     plt.tight_layout()
-    plt.savefig(str(figures_dir / 'dashboard_summary.png'), dpi=150)
+    plt.savefig(str(out_dir / 'dashboard_summary.png'), dpi=150)
     plt.close()
 
 
@@ -299,7 +348,7 @@ def main():
     print("\n" + "="*60)
     print("   B+ Tree LTM Performance Visualization")
     print("="*60)
-    print(f"Data directory: {figures_dir}\n")
+    print(f"Data directory: {data_dir}\n")
 
     plot_iops_comparison()
     plot_cache_efficiency()
@@ -307,11 +356,13 @@ def main():
     plot_tree_height_evolution()
     plot_io_pattern_comparison()
     plot_working_set_pressure()
+    plot_scan_pollution()
+    plot_mini_page_buffer()
     plot_summary_dashboard()
 
     print("\n" + "="*60)
     print("   OK: All charts generated successfully!")
-    print(f"   Charts location: {figures_dir}")
+    print(f"   Charts location: {data_dir}")
     print("="*60 + "\n")
 
 

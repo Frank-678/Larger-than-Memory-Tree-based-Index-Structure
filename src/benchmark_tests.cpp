@@ -389,10 +389,303 @@ void Benchmark_WorkingSet_Throughput() {
 }
 
 // ============================================================================
+// Benchmark 8: Scan pollution resistance (LRU vs LRU-K)
+// ============================================================================
+void Benchmark_Scan_Pollution_LRU_vs_LRUK() {
+    std::cout << "\n>>> [Benchmark 8] Scan pollution: LRU vs LRU-K" << std::endl;
+    std::ofstream out_file("data/scan_pollution_lru_vs_lruk.csv");
+    out_file << "Policy,Run,HotHitRate,Evictions,Throughput_IOPS\n";
+
+    for (ReplacementPolicy policy : {ReplacementPolicy::LRU, ReplacementPolicy::LRU_K}) {
+        for (int r = 0; r < 3; ++r) {
+            std::remove("ltm_scan_pollution.db");
+            DiskManager dm("ltm_scan_pollution.db");
+
+            std::vector<page_id_t> hot(4), cold(512);
+            char buf[PAGE_SIZE];
+            for (page_id_t& id : hot) {
+                id = dm.AllocatePage();
+                std::memset(buf, 0x11, PAGE_SIZE);
+                dm.WritePage(id, buf);
+            }
+            for (page_id_t& id : cold) {
+                id = dm.AllocatePage();
+                std::memset(buf, 0x22, PAGE_SIZE);
+                dm.WritePage(id, buf);
+            }
+
+            BufferPool bp(16, &dm, policy, 2);
+
+            // Establish the four hot pages as true K-hot residents.
+            for (int i = 0; i < 64; ++i) {
+                page_id_t hot_id = hot[i % hot.size()];
+                Page* p = bp.FetchPage(hot_id, AccessKind::Regular);
+                if (p) bp.UnpinPage(hot_id, false);
+            }
+
+            bp.ResetStats();
+            auto start = std::chrono::high_resolution_clock::now();
+
+            // Burst scan with no interleaved hot accesses. Plain LRU should evict
+            // the hot pages; LRU-K scan hints should let one-time scan pages evict
+            // one another before established hot pages.
+            for (page_id_t scan_id : cold) {
+                Page* s = bp.FetchPage(scan_id, AccessKind::Scan);
+                if (s) bp.UnpinPage(scan_id, false);
+            }
+
+            int hot_hits = 0;
+            for (page_id_t hot_id : hot) {
+                BufferPoolStats before = bp.GetStats();
+                Page* h = bp.FetchPage(hot_id, AccessKind::Regular);
+                BufferPoolStats after = bp.GetStats();
+                if (h) bp.UnpinPage(hot_id, false);
+                if (after.hits > before.hits) hot_hits++;
+            }
+
+            auto end = std::chrono::high_resolution_clock::now();
+            double ms = std::chrono::duration<double, std::milli>(end - start).count();
+            BufferPoolStats stats = bp.GetStats();
+            out_file << (policy == ReplacementPolicy::LRU ? "LRU" : "LRU-K") << ","
+                     << r << "," << (static_cast<double>(hot_hits) / hot.size()) << ","
+                     << stats.evictions << "," << static_cast<int>((cold.size() + hot.size()) / ms * 1000.0) << "\n";
+        }
+    }
+    out_file.close();
+    std::cout << "[OK] Data written to data/scan_pollution_lru_vs_lruk.csv" << std::endl;
+}
+
+// ============================================================================
+// Benchmark 9: Mini-page write buffer
+// ============================================================================
+void Benchmark_MiniPage_Write_Buffer() {
+    std::cout << "\n>>> [Benchmark 9] Mini-page write buffer" << std::endl;
+    std::ofstream out_file("data/mini_page_write_buffer.csv");
+    out_file << "Mode,LogicalBytes,EstimatedPhysicalBytes,WAF,MiniFlushes\n";
+
+    const int updates = 4096;
+    const int update_size = 8;
+
+    {
+        std::remove("ltm_minipage_direct.db");
+        DiskManager dm("ltm_minipage_direct.db");
+        BufferPool bp(4, &dm);
+        page_id_t pid;
+        Page* p = bp.NewPage(&pid);
+        if (p) bp.UnpinPage(pid, true);
+        for (int i = 0; i < updates; ++i) {
+            Page* page = bp.FetchPage(pid);
+            if (page) {
+                std::memset(page->GetData() + ((i * update_size) % (PAGE_SIZE - update_size)), 0xAB, update_size);
+                bp.UnpinPage(pid, true);
+            }
+        }
+        int64_t logical = static_cast<int64_t>(updates) * update_size;
+        int64_t physical = static_cast<int64_t>(updates) * PAGE_SIZE;
+        out_file << "Direct," << logical << "," << physical << "," << (static_cast<double>(physical) / logical) << ",0\n";
+    }
+
+    {
+        std::remove("ltm_minipage_buffered.db");
+        DiskManager dm("ltm_minipage_buffered.db");
+        BufferPool bp(4, &dm);
+        page_id_t pid;
+        Page* p = bp.NewPage(&pid);
+        if (p) bp.UnpinPage(pid, true);
+        char bytes[update_size];
+        std::memset(bytes, 0xCD, update_size);
+        for (int i = 0; i < updates; ++i) {
+            bp.MiniWrite(pid, (i * update_size) % (PAGE_SIZE - update_size), bytes, update_size);
+        }
+        bp.FlushAllMiniPages();
+        BufferPoolStats stats = bp.GetStats();
+        int64_t logical = static_cast<int64_t>(updates) * update_size;
+        int64_t physical = stats.mini_flushes * PAGE_SIZE;
+        out_file << "MiniPage," << logical << "," << physical << "," << (static_cast<double>(physical) / logical) << "," << stats.mini_flushes << "\n";
+    }
+
+    out_file.close();
+    std::cout << "[OK] Data written to data/mini_page_write_buffer.csv" << std::endl;
+}
+
+// ============================================================================
+// Research benchmark: Structure-Aware Cost Replacement (SACR)
+//
+// The trace deliberately mixes three signals that conventional recency sees
+// only as undifferentiated page references:
+//   1) repeated B+ tree path pages (root / internal / leaf),
+//   2) one-pass leaf scans, and
+//   3) dirty update leaves.
+// We report logical page reads (misses), page writes caused by eviction, and
+// their sum.  This is a buffer-level I/O metric, not a device-level claim.
+// ============================================================================
+namespace {
+struct SACRVariant {
+    const char* name;
+    ReplacementPolicy policy;
+    bool scan_hint;
+    bool structure;
+    bool write_cost;
+};
+
+struct WorkloadMix {
+    const char* name;
+    int point;
+    int scan;
+    int update;
+};
+
+void PreparePages(DiskManager& dm, std::vector<page_id_t>* ids, int count, char fill) {
+    ids->resize(count);
+    char page[PAGE_SIZE];
+    std::memset(page, fill, PAGE_SIZE);
+    for (page_id_t& id : *ids) {
+        id = dm.AllocatePage();
+        dm.WritePage(id, page);
+    }
+}
+
+void RunSACRTrace(const SACRVariant& variant, const WorkloadMix& mix,
+                  int run, double write_cost, std::ostream& out) {
+    std::remove("ltm_sacr.db");
+    DiskManager dm("ltm_sacr.db");
+
+    std::vector<page_id_t> internal, hot, update, scan;
+    PreparePages(dm, &internal, 12, 0x10);
+    PreparePages(dm, &hot, 8, 0x20);
+    PreparePages(dm, &update, 16, 0x30);
+    PreparePages(dm, &scan, 128, 0x40);
+
+    BufferPool bp(24, &dm, variant.policy, 2);
+    if (variant.policy == ReplacementPolicy::SACR) {
+        bp.ConfigureSACR(variant.structure, variant.write_cost, 1.0, write_cost);
+    }
+
+    auto touch = [&](page_id_t id, AccessKind kind, PageRole role, int depth,
+                     bool dirty) {
+        Page* page = bp.FetchPage(id, kind, role, depth);
+        if (!page) return;
+        if (dirty) page->GetData()[0] = static_cast<char>(page->GetData()[0] + 1);
+        bp.UnpinPage(id, dirty);
+    };
+
+    // Establish reusable path and leaf evidence before measurement.
+    for (int i = 0; i < 96; ++i) {
+        touch(internal[0], AccessKind::Regular, PageRole::Internal, 0, false);
+        touch(internal[1 + (i % 11)], AccessKind::Regular, PageRole::Internal, 1, false);
+        touch(hot[i % hot.size()], AccessKind::Regular, PageRole::Leaf, 2, false);
+    }
+
+    bp.ResetStats();
+    const int logical_ops = 24000;
+    int scan_cursor = run * 17;
+    auto start = std::chrono::high_resolution_clock::now();
+
+    for (int i = 0; i < logical_ops; ++i) {
+        int selector = (i * 37 + run * 19) % 100;
+        if (selector < mix.point) {
+            // Skewed point reads: two leaves receive most requests.
+            int leaf = ((i + run) % 10 < 7) ? ((i + run) & 1)
+                                             : ((i * 5 + run) % hot.size());
+            touch(internal[0], AccessKind::Regular, PageRole::Internal, 0, false);
+            touch(internal[1 + ((i * 7 + run) % 11)], AccessKind::Regular, PageRole::Internal, 1, false);
+            touch(hot[leaf], AccessKind::Regular, PageRole::Leaf, 2, false);
+        } else if (selector < mix.point + mix.scan) {
+            AccessKind kind = variant.scan_hint ? AccessKind::Scan : AccessKind::Regular;
+            for (int j = 0; j < 4; ++j) {
+                page_id_t id = scan[scan_cursor++ % scan.size()];
+                touch(id, kind, PageRole::Leaf, 2, false);
+            }
+        } else {
+            int leaf = (i * 11 + run * 3) % update.size();
+            touch(internal[0], AccessKind::Update, PageRole::Internal, 0, false);
+            touch(internal[1 + ((i * 5 + leaf) % 11)], AccessKind::Update, PageRole::Internal, 1, false);
+            touch(update[leaf], AccessKind::Update, PageRole::Leaf, 2, true);
+        }
+    }
+
+    auto end = std::chrono::high_resolution_clock::now();
+    double elapsed_ms = std::chrono::duration<double, std::milli>(end - start).count();
+    // Charge every policy for terminal dirty pages as well as eviction writes.
+    // Otherwise a policy could appear to eliminate writes merely by postponing
+    // them beyond the measurement window.
+    bp.FlushAllPages();
+    BufferPoolStats stats = bp.GetStats();
+    double hit_rate = stats.fetches == 0 ? 0.0
+        : static_cast<double>(stats.hits) / stats.fetches;
+    int64_t total_io = stats.misses + stats.dirty_flushes;
+    double weighted_cost = stats.misses + write_cost * stats.dirty_flushes;
+    double throughput = stats.fetches / elapsed_ms * 1000.0;
+
+    out << mix.name << ',' << variant.name << ',' << run << ','
+        << write_cost << ',' << stats.fetches << ',' << stats.hits << ','
+        << stats.misses << ',' << stats.dirty_flushes << ',' << total_io << ','
+        << weighted_cost << ',' << hit_rate << ',' << static_cast<int64_t>(throughput) << '\n';
+}
+}  // namespace
+
+void Benchmark_SACR_Ablation() {
+    std::cout << "\n>>> [Research] SACR baseline and ablation" << std::endl;
+    std::ofstream out_file("data/sacr_ablation.csv");
+    out_file << "Workload,Policy,Run,WriteCost,Fetches,Hits,Misses,DirtyFlushes,TotalIO,WeightedIOCost,HitRate,Throughput_IOPS\n";
+
+    const std::vector<SACRVariant> variants = {
+        {"LRU", ReplacementPolicy::LRU, false, false, false},
+        {"LRU-K", ReplacementPolicy::LRU_K, false, false, false},
+        {"Semantic-LRU-K", ReplacementPolicy::LRU_K, true, false, false},
+        {"SACR-R", ReplacementPolicy::SACR, true, false, false},
+        {"SACR-RS", ReplacementPolicy::SACR, true, true, false},
+        {"SACR-RSW", ReplacementPolicy::SACR, true, true, true},
+    };
+    const std::vector<WorkloadMix> mixes = {
+        {"scan-heavy", 50, 35, 15},
+        {"balanced", 50, 25, 25},
+        {"update-heavy", 45, 10, 45},
+    };
+
+    for (const WorkloadMix& mix : mixes) {
+        for (const SACRVariant& variant : variants) {
+            for (int run = 0; run < 3; ++run) {
+                // A common cost ratio is applied to every policy.  Baselines
+                // ignore it during victim selection; SACR-RSW optimizes for it.
+                RunSACRTrace(variant, mix, run, 4.0, out_file);
+            }
+        }
+    }
+    out_file.close();
+    std::cout << "[OK] Data written to data/sacr_ablation.csv" << std::endl;
+}
+
+void Benchmark_SACR_Cost_Sensitivity() {
+    std::cout << "\n>>> [Research] SACR read/write cost sensitivity" << std::endl;
+    std::ofstream out_file("data/sacr_cost_sensitivity.csv");
+    out_file << "Workload,Policy,Run,WriteCost,Fetches,Hits,Misses,DirtyFlushes,TotalIO,WeightedIOCost,HitRate,Throughput_IOPS\n";
+
+    const SACRVariant structure = {"SACR-RS", ReplacementPolicy::SACR, true, true, false};
+    const SACRVariant full = {"SACR-RSW", ReplacementPolicy::SACR, true, true, true};
+    const WorkloadMix update_heavy = {"update-heavy", 45, 10, 45};
+    for (double write_cost : {0.25, 0.5, 1.0, 2.0, 4.0}) {
+        for (int run = 0; run < 3; ++run) {
+            RunSACRTrace(structure, update_heavy, run, write_cost, out_file);
+            RunSACRTrace(full, update_heavy, run, write_cost, out_file);
+        }
+    }
+    out_file.close();
+    std::cout << "[OK] Data written to data/sacr_cost_sensitivity.csv" << std::endl;
+}
+
+void RunResearchBenchmarks() {
+    std::filesystem::create_directories("data");
+    Benchmark_SACR_Ablation();
+    Benchmark_SACR_Cost_Sensitivity();
+}
+
+// ============================================================================
 // Run all benchmarks
 // ============================================================================
 void RunAllBenchmarks() {
     std::cout << "\n========== BENCHMARKS ==========" << std::endl;
+    std::filesystem::create_directories("data");
 
     Benchmark_Lookup_Performance();
     Benchmark_Cache_Pressure();
@@ -401,6 +694,10 @@ void RunAllBenchmarks() {
     Benchmark_Write_Amplification();
     Benchmark_Mixed_Workload();
     Benchmark_WorkingSet_Throughput();
+    Benchmark_Scan_Pollution_LRU_vs_LRUK();
+    Benchmark_MiniPage_Write_Buffer();
+    Benchmark_SACR_Ablation();
+    Benchmark_SACR_Cost_Sensitivity();
 
     std::cout << "\n========== All benchmarks complete ==========" << std::endl;
 }

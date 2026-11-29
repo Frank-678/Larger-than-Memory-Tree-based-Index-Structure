@@ -4,9 +4,11 @@ REM LTM B+ Tree - Complete Data Generation & Visualization Pipeline (Windows)
 REM ============================================================================
 
 setlocal enabledelayedexpansion
-set PROJECT_ROOT=%~dp0
-set BUILD_DIR=%PROJECT_ROOT%build
-set DATA_DIR=%PROJECT_ROOT%data
+set PROJECT_ROOT=%~dp0..
+set BUILD_DIR=%PROJECT_ROOT%\build
+set DATA_DIR=%PROJECT_ROOT%\data
+set RESULT_DIR=%PROJECT_ROOT%\result
+set PLOTS_DIR=%RESULT_DIR%\plots
 set BIN=%BUILD_DIR%\Release\ltm_index.exe
 
 echo.
@@ -73,7 +75,7 @@ echo.
 
 REM Step 5: Generate visualizations
 echo [5] Generating visualization charts...
-python "%PROJECT_ROOT%benchmark_visualizer.py"
+python "%PROJECT_ROOT%\scripts\benchmark_visualizer.py"
 if errorlevel 1 (
     echo ERROR: Visualization generation failed!
     exit /b 1
@@ -81,7 +83,7 @@ if errorlevel 1 (
 echo.
 echo     OK: Visualization completed
 echo     Generated charts:
-dir "%DATA_DIR%\*.png" 2>nul || echo     (checking files...)
+dir "%PLOTS_DIR%\*.png" 2>nul || echo     (checking files...)
 echo.
 
 REM Step 6: Summary

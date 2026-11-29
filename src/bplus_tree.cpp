@@ -43,8 +43,11 @@ bool BPlusTree::GetValue(const KeyType& key, ValueType* result) {
     if (root_page_id_ == INVALID_PAGE_ID) return false;
 
     page_id_t curr_id = root_page_id_;
-    Page* page = buffer_pool_->FetchPage(curr_id);
+    int depth = 0;
+    Page* page = buffer_pool_->FetchPage(curr_id, AccessKind::Regular);
     auto* node = reinterpret_cast<BPlusTreeNodeHeader*>(page->GetData());
+    buffer_pool_->SetPageContext(curr_id,
+        node->is_leaf_ ? PageRole::Leaf : PageRole::Internal, depth);
 
     // Traverse internal nodes down to the leaf level
     while (!node->is_leaf_) {
@@ -55,8 +58,11 @@ bool BPlusTree::GetValue(const KeyType& key, ValueType* result) {
         buffer_pool_->UnpinPage(curr_id, false);
 
         curr_id = next_id;
-        page = buffer_pool_->FetchPage(curr_id);
+        depth++;
+        page = buffer_pool_->FetchPage(curr_id, AccessKind::Regular);
         node = reinterpret_cast<BPlusTreeNodeHeader*>(page->GetData());
+        buffer_pool_->SetPageContext(curr_id,
+            node->is_leaf_ ? PageRole::Leaf : PageRole::Internal, depth);
     }
 
     // Binary search within the leaf node
@@ -90,28 +96,35 @@ bool BPlusTree::Insert(const KeyType& key, const ValueType& value) {
         root_node->max_size_ = 250;
         root_node->next_page_id_ = INVALID_PAGE_ID;
         root_node->array_[0] = {key, value};
+        buffer_pool_->SetPageContext(root_page_id_, PageRole::Leaf, 0);
         
         buffer_pool_->UnpinPage(root_page_id_, true);
         return true;
     }
 
     // Record the traversal path for upward split propagation
-    std::vector<page_id_t> path;
+    std::vector<std::pair<page_id_t, int>> path;
     page_id_t curr_id = root_page_id_;
-    Page* page = buffer_pool_->FetchPage(curr_id);
+    int depth = 0;
+    Page* page = buffer_pool_->FetchPage(curr_id, AccessKind::Update);
     auto* node = reinterpret_cast<BPlusTreeNodeHeader*>(page->GetData());
+    buffer_pool_->SetPageContext(curr_id,
+        node->is_leaf_ ? PageRole::Leaf : PageRole::Internal, depth);
 
     // 1. Traverse down to the leaf, recording the path
     while (!node->is_leaf_) {
-        path.push_back(curr_id);
+        path.push_back({curr_id, depth});
         int child_idx = FindChildIndex(node, key);
         page_id_t next_id = static_cast<page_id_t>(node->array_[child_idx].second);
         
         buffer_pool_->UnpinPage(curr_id, false);
         
         curr_id = next_id;
-        page = buffer_pool_->FetchPage(curr_id);
+        depth++;
+        page = buffer_pool_->FetchPage(curr_id, AccessKind::Update);
         node = reinterpret_cast<BPlusTreeNodeHeader*>(page->GetData());
+        buffer_pool_->SetPageContext(curr_id,
+            node->is_leaf_ ? PageRole::Leaf : PageRole::Internal, depth);
     }
 
     // 2. Check for duplicate key
@@ -148,6 +161,8 @@ bool BPlusTree::Insert(const KeyType& key, const ValueType& value) {
         
         new_node->is_leaf_ = is_leaf;
         new_node->max_size_ = node->max_size_;
+        buffer_pool_->SetPageContext(new_page_id,
+            is_leaf ? PageRole::Leaf : PageRole::Internal, depth);
         
         // Split: move half of the entries to the new node
         int split_idx = node->current_size_ / 2;
@@ -187,15 +202,22 @@ bool BPlusTree::Insert(const KeyType& key, const ValueType& value) {
             new_root->array_[1] = {up_key, new_page_id}; // Right child
 
             root_page_id_ = new_root_id;
+            buffer_pool_->SetPageContext(new_root_id, PageRole::Internal, 0);
+            buffer_pool_->SetPageContext(node_id,
+                is_leaf ? PageRole::Leaf : PageRole::Internal, 1);
+            buffer_pool_->SetPageContext(new_page_id,
+                is_leaf ? PageRole::Leaf : PageRole::Internal, 1);
             buffer_pool_->UnpinPage(new_root_id, true);
             break;
         } else {
             // Propagate split upward: insert the split key into the parent
-            page_id_t parent_id = path.back();
+            page_id_t parent_id = path.back().first;
+            depth = path.back().second;
             path.pop_back();
             
-            Page* parent_page = buffer_pool_->FetchPage(parent_id);
+            Page* parent_page = buffer_pool_->FetchPage(parent_id, AccessKind::Update);
             node = reinterpret_cast<BPlusTreeNodeHeader*>(parent_page->GetData());
+            buffer_pool_->SetPageContext(parent_id, PageRole::Internal, depth);
             node_id = parent_id;
             is_leaf = false;
             
@@ -218,6 +240,8 @@ int BPlusTree::GetHeight() const {
     page_id_t curr_id = root_page_id_;
     Page* page = const_cast<BufferPool*>(buffer_pool_)->FetchPage(curr_id);
     auto* node = reinterpret_cast<BPlusTreeNodeHeader*>(page->GetData());
+    const_cast<BufferPool*>(buffer_pool_)->SetPageContext(curr_id,
+        node->is_leaf_ ? PageRole::Leaf : PageRole::Internal, 0);
     
     while (!node->is_leaf_) {
         height++;
@@ -227,6 +251,8 @@ int BPlusTree::GetHeight() const {
         curr_id = next_id;
         page = const_cast<BufferPool*>(buffer_pool_)->FetchPage(curr_id);
         node = reinterpret_cast<BPlusTreeNodeHeader*>(page->GetData());
+        const_cast<BufferPool*>(buffer_pool_)->SetPageContext(curr_id,
+            node->is_leaf_ ? PageRole::Leaf : PageRole::Internal, height);
     }
     
     height++; // Count the leaf level

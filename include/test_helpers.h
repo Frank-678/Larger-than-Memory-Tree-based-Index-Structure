@@ -25,7 +25,10 @@ inline void AssertTopologicalPoint(bool condition, const std::string& func_name,
 // Print summary of test results
 inline void PrintTestSummary() {
     std::cout << "\n==========================================" << std::endl;
-    std::cout << "  Test Summary: " << g_pass_count << " passed, "
-              << g_fail_count << " failed" << std::endl;
+    if (g_fail_count == 0) {
+        std::cout << "  Basic correctness checks completed" << std::endl;
+    } else {
+        std::cout << "  Correctness checks reported failures" << std::endl;
+    }
     std::cout << "==========================================" << std::endl;
 }

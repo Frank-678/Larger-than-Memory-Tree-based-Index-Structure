@@ -197,6 +197,8 @@ static void Test_BufferPool_Flooding() {
     page_id_t root_id, internal_id;
     Page* root_page = bp.NewPage(&root_id);
     Page* internal_page = bp.NewPage(&internal_id);
+    AssertTopologicalPoint(root_page != nullptr && internal_page != nullptr,
+        "Test_5", 0, "Initial pages allocated before flooding");
     bp.UnpinPage(root_id, false);
     bp.UnpinPage(internal_id, false);
 
@@ -393,6 +395,157 @@ static void Test_Crash_Recovery() {
 }
 
 // ============================================================================
+// Test 9: LRU-K scan-resistant hot page retention
+// ============================================================================
+static void Test_LRUK_Scan_Resistance() {
+    std::cout << "\n>>> [Test 9] LRU-K scan-resistant hot page retention" << std::endl;
+    const std::string file_name = "ltm_test_9_lruk.db";
+    std::remove(file_name.c_str());
+    DiskManager dm(file_name);
+    BufferPool bp(3, &dm, ReplacementPolicy::LRU_K, 2);
+
+    page_id_t hot, warm, scan1, scan2, scan3;
+    bp.NewPage(&hot); bp.UnpinPage(hot, true);
+    bp.NewPage(&warm); bp.UnpinPage(warm, true);
+    bp.NewPage(&scan1); bp.UnpinPage(scan1, true);
+
+    for (int i = 0; i < 3; ++i) {
+        Page* hot_page = bp.FetchPage(hot, AccessKind::Regular);
+        AssertTopologicalPoint(hot_page != nullptr, "Test_9", 1, "Hot page regular fetch succeeds");
+        bp.UnpinPage(hot, false);
+    }
+
+    bp.NewPage(&scan2); bp.UnpinPage(scan2, true);
+    bp.NewPage(&scan3); bp.UnpinPage(scan3, true);
+
+    BufferPoolStats before = bp.GetStats();
+    Page* hot_again = bp.FetchPage(hot, AccessKind::Regular);
+    BufferPoolStats after = bp.GetStats();
+    AssertTopologicalPoint(hot_again != nullptr, "Test_9", 2, "Hot page survives scan pressure");
+    AssertTopologicalPoint(after.hits > before.hits, "Test_9", 3, "Hot page fetch is a cache hit");
+    bp.UnpinPage(hot, false);
+}
+
+// ============================================================================
+// Test 10: PageGuard automatic unpin
+// ============================================================================
+static void Test_PageGuard_Auto_Unpin() {
+    std::cout << "\n>>> [Test 10] PageGuard automatic unpin" << std::endl;
+    const std::string file_name = "ltm_test_10_guard.db";
+    std::remove(file_name.c_str());
+    DiskManager dm(file_name);
+    BufferPool bp(1, &dm);
+
+    page_id_t p0;
+    {
+        PageGuard guard = bp.NewPageGuard(&p0);
+        AssertTopologicalPoint(guard.IsValid(), "Test_10", 1, "Guarded new page is valid");
+        guard.Data()[0] = 42;
+        guard.MarkDirty();
+    }
+
+    page_id_t p1;
+    Page* second = bp.NewPage(&p1);
+    AssertTopologicalPoint(second != nullptr, "Test_10", 2, "Frame reusable after guard destructor unpins");
+    bp.UnpinPage(p1, false);
+}
+
+// ============================================================================
+// Test 11: Mini-page small write coalescing
+// ============================================================================
+static void Test_MiniPage_Coalescing() {
+    std::cout << "\n>>> [Test 11] Mini-page small write coalescing" << std::endl;
+    const std::string file_name = "ltm_test_11_minipage.db";
+    std::remove(file_name.c_str());
+    DiskManager dm(file_name);
+    BufferPool bp(2, &dm);
+
+    page_id_t pid;
+    Page* page = bp.NewPage(&pid);
+    AssertTopologicalPoint(page != nullptr, "Test_11", 1, "Base page allocated");
+    bp.UnpinPage(pid, true);
+
+    const char a[4] = {'L','T','M','1'};
+    const char b[4] = {'T','R','E','E'};
+    AssertTopologicalPoint(bp.MiniWrite(pid, 16, a, 4), "Test_11", 2, "First mini write accepted");
+    AssertTopologicalPoint(bp.MiniWrite(pid, 64, b, 4), "Test_11", 3, "Second mini write accepted");
+    AssertTopologicalPoint(bp.FlushMiniPage(pid), "Test_11", 4, "Mini writes flushed");
+
+    Page* verify = bp.FetchPage(pid);
+    AssertTopologicalPoint(std::memcmp(verify->GetData() + 16, a, 4) == 0, "Test_11", 5, "First mini write persisted in page image");
+    AssertTopologicalPoint(std::memcmp(verify->GetData() + 64, b, 4) == 0, "Test_11", 6, "Second mini write persisted in page image");
+    bp.UnpinPage(pid, false);
+}
+
+// ============================================================================
+// Test 12: Mini-page flush during eviction
+// ============================================================================
+static void Test_MiniPage_Eviction_Flush() {
+    std::cout << "\n>>> [Test 12] Mini-page flush during eviction" << std::endl;
+    const std::string file_name = "ltm_test_12_minipage_evict.db";
+    std::remove(file_name.c_str());
+
+    page_id_t pid;
+    const char bytes[4] = {'E','V','I','C'};
+    {
+        DiskManager dm(file_name);
+        BufferPool bp(1, &dm);
+        Page* page = bp.NewPage(&pid);
+        AssertTopologicalPoint(page != nullptr, "Test_12", 1, "Single-frame base page allocated");
+        bp.UnpinPage(pid, true);
+        AssertTopologicalPoint(bp.MiniWrite(pid, 32, bytes, 4), "Test_12", 2,
+            "Mini write buffered before eviction");
+
+        page_id_t evictor;
+        Page* other = bp.NewPage(&evictor);
+        AssertTopologicalPoint(other != nullptr, "Test_12", 3,
+            "New page allocation evicts mini-buffered victim");
+        bp.UnpinPage(evictor, false);
+    }
+
+    {
+        DiskManager dm(file_name);
+        BufferPool bp(1, &dm);
+        Page* verify = bp.FetchPage(pid);
+        AssertTopologicalPoint(verify != nullptr, "Test_12", 4, "Evicted page can be reloaded");
+        AssertTopologicalPoint(std::memcmp(verify->GetData() + 32, bytes, 4) == 0,
+            "Test_12", 5, "Mini write survived eviction flush");
+        bp.UnpinPage(pid, false);
+    }
+}
+
+// ============================================================================
+// Test 13: Optimistic crabbing pin discipline
+// ============================================================================
+static void Test_OptimisticCrabbing_Pin_Discipline() {
+    std::cout << "\n>>> [Test 13] Optimistic crabbing pin discipline" << std::endl;
+    const std::string file_name = "ltm_test_13_crabbing.db";
+    std::remove(file_name.c_str());
+    DiskManager dm(file_name);
+    BufferPool bp(4, &dm);
+    BPlusTree tree(&bp);
+
+    for (int i = 1; i <= 2000; ++i) {
+        tree.Insert(i, i * 10);
+    }
+    bool all_lookup_ok = true;
+    for (int i = 1; i <= 2000; ++i) {
+        ValueType value;
+        if (!tree.GetValue(i, &value) || value != i * 10) {
+            all_lookup_ok = false;
+            break;
+        }
+    }
+    AssertTopologicalPoint(all_lookup_ok, "Test_13", 1,
+        "All 2,000 repeated lookups return correct values under small pool");
+
+    page_id_t extra;
+    Page* page = bp.NewPage(&extra);
+    AssertTopologicalPoint(page != nullptr, "Test_13", 2, "No leaked pins block new page allocation");
+    bp.UnpinPage(extra, false);
+}
+
+// ============================================================================
 // Run all correctness tests
 // ============================================================================
 void RunAllCorrectnessTests() {
@@ -406,6 +559,11 @@ void RunAllCorrectnessTests() {
     Test_BufferPool_Thrashing();
     Test_BufferPool_StateMachine();
     Test_Crash_Recovery();
+    Test_LRUK_Scan_Resistance();
+    Test_PageGuard_Auto_Unpin();
+    Test_MiniPage_Coalescing();
+    Test_MiniPage_Eviction_Flush();
+    Test_OptimisticCrabbing_Pin_Discipline();
 
     std::cout << "\n========== Correctness tests complete ==========" << std::endl;
 }

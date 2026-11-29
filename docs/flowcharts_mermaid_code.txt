@@ -1,0 +1,81 @@
+# 论文流程图与架构图标准 Mermaid Flowchart 源码（可直接粘贴至 Typora / Mermaid Live / Markdown 渲染导出 SVG/PNG）
+
+## 图1：通用 Larger-than-Memory 树形索引三层解耦架构图
+
+```mermaid
+flowchart TD
+    subgraph L1["Layer 1: 树形索引适配层（仅持有逻辑页号 page_id）"]
+        BPT["B+ 树核心原型 BPlusTree（已实现）<br/>GetValue / Insert / 节点分裂与根生长<br/>乐观蟹行 Pin 交接 · SetPageContext(Role, Depth)"]
+        EXT["通用树形索引扩展接口（规划）<br/>R-Tree / Trie 统一页式契约<br/>预留 Delete / Merge / RangeScan"]
+    end
+
+    subgraph L2["Layer 2: 固定预算缓冲池与 SACR 替换决策层（BufferPool，容量 B 帧）"]
+        FM["帧管理与安全不变式<br/>page_table_ + LRUNode[B] O(1)<br/>PageGuard RAII（pin_count > 0 禁淘汰）"]
+        SACR["SACR 三证据联合淘汰引擎<br/>R(p): 扫描过滤 K=2 距离与 EWMA τ<br/>S(p): 深度 1/(d+1) · W(p): 脏页/小写"]
+        MP["MiniPage 小写聚合缓冲<br/>MiniWrite(pid, offset, data)<br/>满 4KB / 淘汰 / 显式刷新合并"]
+        LOSS["统一目标函数：Q(p)=1-[1-R(p)][1-0.65S(p)] → L(p)=c_r·Q(p)+c_w·W(p) → victim=arg min L(p)"]
+        FM --> SACR
+        MP --> SACR
+        SACR --> LOSS
+    end
+
+    subgraph L3["Layer 3: 外存页存储管理层（DiskManager，4096B 定长页文件）"]
+        MAP["定长页寻址映射<br/>offset = page_id × 4096"]
+        ALLOC["稀疏页分配与整页落盘<br/>AllocatePage() / WritePage()"]
+        REC["重启页号边界恢复<br/>next_page_id = file_size / 4096"]
+    end
+
+    BPT -->|"FetchPage / NewPage / Unpin"| FM
+    BPT -->|"AccessKind + (Role, Depth)"| SACR
+    EXT -.->|"通用页契约（预留）"| MP
+    LOSS -->|"ReadPage(pid)"| MAP
+    LOSS -->|"WritePage(pid)"| ALLOC
+    LOSS -->|"AllocatePage()"| REC
+```
+
+## 图2(b)：B+ 树插入溢出分裂传播与乐观蟹行 Pin 交接流程图
+
+```mermaid
+flowchart TD
+    S1["1. 根下行（Optimistic Crabbing）<br/>FetchPage → SetPageContext → path.push({curr, depth}) → 立即 Unpin 父页"]
+    S2["2. 叶节点二分查重；若无重复则 InsertAt() 有序插入槽位"]
+    D1{"current_size_ >=<br/>max_size_(250)?"}
+    END1["Unpin(dirty=true)<br/>插入完成"]
+    S3["3. NewPage 分配右兄弟，按 split_idx = size/2 对半分裂<br/>叶节点复制上推并更新叶链 / 内部节点推送，双方 Unpin(dirty)"]
+    D2{"path 为空？<br/>（分裂传播至根）"}
+    P1["弹出父页 ID 与深度<br/>Fetch 父页并插入 (up_key, new_pid)"]
+    P2["NewPage 创建新根（depth=0）<br/>更新 root_page_id_，树高 +1<br/>同步 SetPageContext 刷新深度"]
+
+    S1 --> S2 --> D1
+    D1 -->|"否"| END1
+    D1 -->|"是（溢出）"| S3 --> D2
+    D2 -->|"否"| P1 -->|"级联检查"| D1
+    D2 -->|"是"| P2
+```
+
+## 图3：SACR 页面替换执行流程图
+
+```mermaid
+flowchart TD
+    A["FetchPage(pid, AccessKind)<br/>查询 page_table_"] --> B{"页表命中？"}
+    B -->|"是 (Hit)"| H["Hit 快路径：pin_count++<br/>移出 LRU 链并 RecordAccess"]
+    B -->|"否 (Miss)"| C{"有空闲帧？<br/>PopFromFree()"}
+    C -->|"是"| F["直接分配空闲帧<br/>ReadPage 装入并更新页表"]
+    C -->|"否（触发淘汰）"| E
+
+    subgraph SACR_ENGINE["FindSACRVictim() 遍历未固定候选页集合 E = { p | pin_count(p)==0 } [O(B)]"]
+        E["遍历候选帧 p ∈ E"]
+        R["复用证据 R(p)<br/>Scan 不进 K=2 历史<br/>R(p) = τ / (τ + Δ_K(p))"]
+        S["结构先验 S(p)<br/>内部节点 1/(depth+1)<br/>叶/未知取 0（可消融）"]
+        W["写回损失 W(p)<br/>干净=0，普通脏页=1<br/>含 MiniPage 时 max{dirty, 1+(1-b/P)}"]
+        Q["Noisy-OR 融合<br/>Q(p) = 1 - [1-R(p)][1-0.65S(p)]"]
+        L["统一淘汰损失<br/>L(p) = c_r·Q(p) + c_w·W(p)<br/>选 arg min L(p)（同分取更早）"]
+        E --> R & S & W
+        R & S --> Q --> L
+        W --> L
+    end
+
+    L -->|"锁定牺牲帧"| X1["1. ApplyMiniPageToFrame(victim)<br/>若 is_dirty_ 则 WritePage(4KB)"]
+    X1 --> X2["2. 移除旧映射、Detach、ResetMemory<br/>ReadPage(target)，置 pin=1"]
+    X2 --> X3["3. page_table_[target] = frame<br/>RecordAccess 并按需发布语义"]
+```

@@ -1,0 +1,3 @@
+Mode,LogicalBytes,EstimatedPhysicalBytes,WAF,MiniFlushes
+Direct,32768,16777216,512,0
+MiniPage,32768,32768,1,8
